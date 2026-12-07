@@ -842,7 +842,7 @@ def _basic_menu() -> None:
 # CLI
 # ---------------------------------------------------------------------------
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(prog="factory", description="Install Factory skills and manage cron-style agents.")
+    p = argparse.ArgumentParser(prog="factory", description="Install Factory skills, manage scheduled agents, and use initiative inboxes.")
     sub = p.add_subparsers(dest="cmd")
 
     for command, help_text in (
@@ -862,6 +862,8 @@ def build_parser() -> argparse.ArgumentParser:
         sp.add_argument("repo", nargs="?", default=".", help="target repo (default: cwd)")
         if name != "remove":
             sp.add_argument("--interval", type=int, help="run interval in minutes")
+    from factory_inbox import add_parser
+    add_parser(sub)
     return p
 
 
@@ -885,6 +887,9 @@ def main(argv: list[str]) -> None:
             interactive(start="agents")
         else:
             dispatch[args.acmd](args)
+    elif args.cmd == "inbox":
+        from factory_inbox import main as inbox_main
+        sys.exit(inbox_main(args))
 
 
 if __name__ == "__main__":
