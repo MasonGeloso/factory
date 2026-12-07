@@ -97,6 +97,9 @@ class Channel:
 
     @property
     def token_env(self):
+        # PortDesk: one agent token per initiative, so each initiative posts as its own agent, never a shared bot.
+        if self.platform == "portdesk":
+            return "PORTDESK_AGENT_TOKEN_" + re.sub(r"[^A-Z0-9]", "_", self.slug.upper())
         return "DISCORD_BOT_TOKEN" if self.platform == "discord" else "SLACK_BOT_TOKEN"
 
     def public(self):
@@ -113,7 +116,7 @@ def channels(repo):
         if len(cells) < 6 or not re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", cells[0]):
             continue
         slug, platform = cells[0], cells[2].lower()
-        if platform not in ("slack", "discord") or not cells[-1].lower().startswith("active"):
+        if platform not in ("slack", "discord", "portdesk") or not cells[-1].lower().startswith("active"):
             continue
         identity = repo / f"factory/initiatives/{slug}.md"
         if not identity.is_file():
@@ -122,7 +125,8 @@ def channels(repo):
         head = identity.read_text().split("## Channel capabilities", 1)[0]
         match = re.search(r"\*\*Channel:\*\*\s*(.+?)(?=\n- \*\*|\n##|\Z)", head, re.S)
         description = match.group(1) if match else cells[1]
-        pattern = r"\b(\d{17,20})\b" if platform == "discord" else r"\b([CG][A-Z0-9]{8,})\b"
+        # A PortDesk channel is named by the agent's deployment: pd:<deployment id> (PortBot → Runners shows it).
+        pattern = {"discord": r"\b(\d{17,20})\b", "portdesk": r"\bpd:(\d{1,9})\b"}.get(platform, r"\b([CG][A-Z0-9]{8,})\b")
         ids = re.findall(pattern, description)
         if not ids:
             raise InboxError(f"No {platform} channel ID in the Identity section for {slug}")
@@ -280,7 +284,7 @@ def waiter(path, key):
 
 
 class API:
-    def __init__(self, channel, token, timeout=20):
+    def __init__(self, channel, token, timeout=20, base=None):
         self.channel = channel
         self.token = token
         self.timeout = timeout
@@ -289,7 +293,9 @@ class API:
         self.progress = None
         self.pending = None
         self.last_notice = 0
-        self.base = "https://discord.com/api/v10" if channel.platform == "discord" else "https://slack.com/api"
+        self.skipped = []
+        self.to_ack = set()
+        self.base = {"discord": "https://discord.com/api/v10", "slack": "https://slack.com/api"}.get(channel.platform) or (base or "") + "/api"
 
     def request(self, path, params=None, body=None):
         # Retry the same GET page, rather than restarting a large paginated scan.
@@ -329,6 +335,9 @@ class API:
             with urllib.request.urlopen(request, timeout=timeout) as response:
                 payload = json.loads(response.read())
         except urllib.error.HTTPError as error:
+            if error.code == 409 and self.channel.platform == "portdesk":
+                raise InboxError("Another consumer (a runner or another waiter) holds this PortDesk agent; waiting for it to let go",
+                                 retry_after=30) from None
             if error.code == 429:
                 try:
                     delay = float(error.headers.get("Retry-After", "30"))
@@ -350,6 +359,9 @@ class API:
         return payload
 
     def latest(self):
+        if self.channel.platform == "portdesk":
+            # Deliveries exist only for messages sent to the agent; every unacknowledged one is wanted, so start at zero.
+            return "0"
         if self.channel.platform == "discord":
             batch = self.request(f"channels/{self.channel.channel_id}/messages", {"limit": 1})
             return batch[0]["id"] if batch else "0"
@@ -357,7 +369,49 @@ class API:
         return (batch.get("messages") or [{}])[0].get("ts", f"{time.time():.6f}")
 
     def poll(self, cursor, include_bots=False):
+        if self.channel.platform == "portdesk":
+            return self.portdesk(cursor, include_bots)
         return self.discord(cursor, include_bots) if self.channel.platform == "discord" else self.slack(cursor, include_bots)
+
+    @property
+    def consumer(self):
+        return f"factory-inbox:{self.channel.slug}"
+
+    def portdesk(self, cursor, include_bots):
+        # PortDesk hands out deliveries by status, not by reading past a cursor, so out-of-order commits cannot be skipped.
+        # The cursor only records the highest delivery id seen. Deliveries are acknowledged on the server in committed(),
+        # after they are stored here, so the SQLite row is the durable copy (the same rule as a runner).
+        batch = self.request("pb/runner/deliveries/wait", body={
+            "deployment_id": int(self.channel.channel_id), "consumer": self.consumer, "wait": 0, "limit": 100, "redeliver": True})
+        deliveries = batch.get("deliveries", [])
+        highest = str(max([int(cursor)] + [d["id"] for d in deliveries]))
+        messages = []
+        for d in deliveries:
+            author = d.get("author") or {}
+            if author.get("bot") and not include_bots:
+                self.skipped.append(d["id"])
+                continue
+            # "d" keeps delivery ids apart from PortDesk message ids (what reply() returns and the outgoing table holds).
+            messages.append({"message_id": f"d{d['id']}", "origin": "portdesk", "delivery_id": d["id"],
+                             "text": d.get("text", ""), "channel": d.get("channel"),
+                             "author": {"id": author.get("id"), "name": author.get("name"), "bot": bool(author.get("bot"))},
+                             "sent_at": d.get("sent_at"), "reply_to": d.get("reply_to"), "reply_text": d.get("reply_text"),
+                             "attachments": d.get("attachments", []), "untrusted": bool(d.get("untrusted")),
+                             "redelivered": bool(d.get("redelivered"))})
+        return highest, messages
+
+    def committed(self, messages):
+        """Called after a poll's messages are stored locally. PortDesk then marks them acknowledged on its side."""
+        if self.channel.platform != "portdesk":
+            return
+        # A failed acknowledgement is kept and sent with the next one; until then PortDesk hands the message back
+        # (redeliver) and the store ignores the duplicate.
+        self.to_ack |= {m["delivery_id"] for m in messages if m.get("origin") == "portdesk"} | set(self.skipped)
+        self.skipped = []
+        if self.to_ack:
+            ids = sorted(self.to_ack)
+            self.request("pb/runner/deliveries/ack", body={"deployment_id": int(self.channel.channel_id), "ids": ids})
+            self.to_ack -= set(ids)
 
     def discord(self, cursor, include_bots):
         path = f"channels/{self.channel.channel_id}/messages"
@@ -450,11 +504,16 @@ class API:
         return highest, normalized
 
     def reply(self, text, message=None, threaded=False):
-        maximum = 2000 if self.channel.platform == "discord" else 4000
+        maximum = {"discord": 2000, "portdesk": 40000}.get(self.channel.platform, 4000)
         if not text.strip() or len(text) > maximum:
             raise InboxError(f"Reply must contain 1–{maximum} characters; nothing was sent (no silent truncation)")
         if threaded and message and message["origin"] != self.channel.platform:
             raise InboxError("A routed request cannot be threaded in the destination channel; send a top-level reply")
+        if self.channel.platform == "portdesk":
+            body = {"deployment_id": int(self.channel.channel_id), "text": text}
+            if threaded and message and message["origin"] == "portdesk":
+                body["delivery_id"] = message["delivery_id"]
+            return str(self.request("pb/agent/reply", body=body)["id"])
         if self.channel.platform == "discord":
             body = {"content": text, "allowed_mentions": {"parse": [], "replied_user": False}}
             if threaded and message and message["origin"] == "discord":
@@ -471,6 +530,10 @@ class API:
 
 def validate_cursor(channel, cursor):
     cursor = cursor.strip()
+    if channel.platform == "portdesk":
+        if not re.fullmatch(r"\d{1,18}", cursor):
+            raise InboxError("PortDesk --after must be a delivery id")
+        return str(int(cursor))
     if channel.platform == "discord":
         if not re.fullmatch(r"\d{1,20}", cursor):
             raise InboxError("Discord --after must be a message ID, not a timestamp")
@@ -492,7 +555,12 @@ def make_api(channel, repo):
     token = credential(channel.token_env, repo)
     if not token:
         raise InboxError(f"Missing {channel.token_env} in the environment or {repo / '.env'}")
-    return API(channel, token)
+    base = None
+    if channel.platform == "portdesk":
+        base = credential("PORTDESK_URL", repo).rstrip("/")
+        if not re.match(r"https?://", base or ""):
+            raise InboxError(f"Missing PORTDESK_URL (the PortDesk address) in the environment or {repo / '.env'}")
+    return API(channel, token, base=base)
 
 
 def initialize(store, channel, api, after=None, lookback=None):
@@ -505,6 +573,8 @@ def initialize(store, channel, api, after=None, lookback=None):
         cursor = validate_cursor(channel, after)
     elif lookback is not None:
         stamp = max(0, time.time() - lookback)
+        if channel.platform == "portdesk":
+            raise InboxError("PortDesk inboxes start from the agent's unacknowledged deliveries; --lookback does not apply")
         cursor = str(max(0, int(stamp * 1000 - 1420070400000)) << 22) if channel.platform == "discord" else f"{stamp:.6f}"
     else:
         cursor = validate_cursor(channel, api.latest())
@@ -542,6 +612,8 @@ def wait(store, channel, api, timeout=None, poll=None, limit=20, include_bots=Fa
                             "messages": pending, "remaining": store.count(channel.key) - len(pending)}
                 cursor, batch = api.poll(cursor, include_bots)
                 store.record(channel.key, cursor, batch)
+                if channel.platform == "portdesk":
+                    api.committed(batch)
                 if failed:
                     if progress:
                         progress("Platform connection recovered")

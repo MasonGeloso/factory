@@ -143,7 +143,15 @@ and the PID of an active inbox wait. Only one wait/init owns each channel;
 crashes release the lock. Ack/reply/route work during a wait.
 
 Credentials: `DISCORD_BOT_TOKEN` / `SLACK_BOT_TOKEN` from environment or repo
-`.env`, read without sourcing or printing tokens. Exit codes: `0` success,
+`.env`, read without sourcing or printing tokens.
+
+**PortDesk** (Medium `PortDesk` in `initiatives.md`; the identity doc's Channel line names the agent's deployment as
+`pd:<id>`, shown in PortBot → Runners): needs `PORTDESK_URL` and one agent token per initiative,
+`PORTDESK_AGENT_TOKEN_<SLUG>` (slug upper-cased, `-` → `_`; made with "Agent token" on the deployment). PortDesk hands
+out messages by delivery, not by cursor: `wait` stores them here first, then acknowledges them on PortDesk; a crash in
+between hands them back (deduplicated by delivery id). Replies go up to 40,000 characters; `--thread` answers in the
+message's thread. A PortBot runner and this inbox cannot read the same agent at once: whichever holds the agent first
+keeps it, and the other gets a retry notice until it lets go (pausing the runner deployment, or ending the wait). Exit codes: `0` success,
 `2` error, `3` wait deadline, `4` another wait owns this channel, `130` interrupted.
 A deadline during a platform scan reports retained state in the JSON result.
 Retry notices go to stderr; some harnesses combine stdout and stderr in their
