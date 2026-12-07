@@ -392,7 +392,8 @@ class API:
                 self.skipped.append(d["id"])
                 continue
             # "d" keeps delivery ids apart from PortDesk message ids (what reply() returns and the outgoing table holds).
-            messages.append({"message_id": f"d{d['id']}", "origin": "portdesk", "delivery_id": d["id"],
+            messages.append({"message_id": f"d{d['id']}", "origin": "portdesk", "delivery_id": d["id"], "kind": d.get("kind", "message"),
+                             "edit_of": d.get("message_id") if d.get("kind") == "edit" else None,
                              "text": d.get("text", ""), "channel": d.get("channel"),
                              "author": {"id": author.get("id"), "name": author.get("name"), "bot": bool(author.get("bot"))},
                              "sent_at": d.get("sent_at"), "reply_to": d.get("reply_to"), "reply_text": d.get("reply_text"),
